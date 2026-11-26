@@ -11,17 +11,14 @@ import torch
 from data_loader.data_loaders import InSARDataLoader
 from utae import UTAE
 import numpy as np
-import matplotlib.pyplot as plt
-from sklearn.metrics import confusion_matrix, precision_score, recall_score, f1_score
-import tifffile as tiff
-from scipy.io import savemat
 import digitalhub as dh
-import glob
 import json
 from osgeo import gdal, ogr, osr
 from data_sampling import reproject_and_clip,get_extent,resize_array,normalize_in_range
 import logging
-from typing import Optional, Sequence, Tuple
+from typing import Dict, List, Mapping, Optional, Sequence, Tuple, Set
+import tempfile
+from datetime import datetime
 from utils.skd_handler import upload_artifact
 
 gdal.UseExceptions()
@@ -51,6 +48,265 @@ def _create_vector_datasource(path: str) -> ogr.DataSource:
     os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
     return driver.CreateDataSource(path)
 
+def _layer_has_id(layer: ogr.Layer, id_field: str) -> bool:
+    if layer.GetLayerDefn().GetFieldIndex(id_field) >= 0:
+        return True
+    fid_column = layer.GetFIDColumn()
+    return bool(fid_column) and fid_column.lower() == id_field.lower()
+
+
+def _feature_id(feat: ogr.Feature, layer: ogr.Layer, id_field: str) -> Optional[int]:
+    """
+    Restituisce l'identificativo di una feature, sia che sia memorizzato come campo
+    normale sia che coincida con la colonna FID del layer (caso tipico di GeoJSON e
+    GeoPackage creati da altri strumenti). None se assente o NULL.
+    """
+    idx = feat.GetFieldIndex(id_field)
+    if idx >= 0:
+        if feat.IsFieldSetAndNotNull(idx):
+            return int(feat.GetField(idx))
+        return None
+    fid_column = layer.GetFIDColumn()
+    if fid_column and fid_column.lower() == id_field.lower():
+        return int(feat.GetFID())
+    return None
+
+
+def _describe_layer_ids(layer: ogr.Layer) -> str:
+    defn = layer.GetLayerDefn()
+    names = [defn.GetFieldDefn(i).GetName() for i in range(defn.GetFieldCount())]
+    return f"campi={names}, colonna FID={layer.GetFIDColumn() or '(nessuna)'}"
+
+def _read_centroid_info(centroid_path: str, id_field: str) -> Tuple[Dict[int, Optional[int]], Set[str], str]:
+    """Legge dal file dei centroidi: {FID: id}, nomi dei campi (minuscoli) e nome del driver."""
+    ds = gdal.OpenEx(centroid_path, gdal.OF_VECTOR | gdal.OF_READONLY)
+    try:
+        layer = ds.GetLayer(0)
+        if not _layer_has_id(layer, id_field):
+            raise ValueError(
+                f"Campo '{id_field}' non trovato in {centroid_path} ({_describe_layer_ids(layer)})."
+            )
+        defn = layer.GetLayerDefn()
+        existing = {defn.GetFieldDefn(i).GetName().lower() for i in range(defn.GetFieldCount())}
+        id_by_fid = {f.GetFID(): _feature_id(f, layer, id_field) for f in layer}
+        return id_by_fid, existing, ds.GetDriver().ShortName
+    finally:
+        ds = None
+
+def _rasterize_polygon_ids(
+    polygon_path: str,
+    id_field: str,
+    height: int,
+    width: int,
+    geo_transform: Sequence[float],
+    projection: Optional[str],
+    all_touched: bool,
+) -> Tuple[np.ndarray, Set[int]]:
+    """
+    Rasterizza gli id dei poligoni sulla griglia della serie. I poligoni vengono prima
+    copiati in un layer in memoria con un campo intero dedicato: la rasterizzazione non
+    dipende cosi' da come l'id e' memorizzato nel file originale (campo o FID) e la
+    riproiezione, se serve, avviene sulle geometrie senza passare da VectorTranslate.
+    """
+    dst_srs = None
+    if projection:
+        dst_srs = osr.SpatialReference()
+        dst_srs.SetFromUserInput(projection)
+        dst_srs.SetAxisMappingStrategy(osr.OAMS_TRADITIONAL_GIS_ORDER)
+
+    poly_ds = gdal.OpenEx(polygon_path, gdal.OF_VECTOR | gdal.OF_READONLY)
+    mem_vector = label_ds = None
+    try:
+        layer = poly_ds.GetLayer(0)
+        if not _layer_has_id(layer, id_field):
+            raise ValueError(
+                f"Campo '{id_field}' non trovato in {polygon_path} ({_describe_layer_ids(layer)})."
+            )
+
+        transform = None
+        poly_srs = layer.GetSpatialRef()
+        if dst_srs is not None and poly_srs is not None:
+            poly_srs = poly_srs.Clone()
+            poly_srs.SetAxisMappingStrategy(osr.OAMS_TRADITIONAL_GIS_ORDER)
+            if not poly_srs.IsSame(dst_srs):
+                logger.info("Riproiezione dei poligoni nel CRS della serie temporale.")
+                transform = osr.CoordinateTransformation(poly_srs, dst_srs)
+        elif dst_srs is not None:
+            logger.warning("I poligoni non hanno un CRS: si assume che siano nel CRS della serie temporale.")
+
+        mem_driver = ogr.GetDriverByName("Memory") or ogr.GetDriverByName("MEM")
+        mem_vector = mem_driver.CreateDataSource("")
+        mem_layer = mem_vector.CreateLayer("polygons", srs=dst_srs, geom_type=ogr.wkbUnknown)
+        mem_layer.CreateField(ogr.FieldDefn("pid_tmp", ogr.OFTInteger64))
+
+        polygon_ids: Set[int] = set()
+        for feat in layer:
+            pid = _feature_id(feat, layer, id_field)
+            geom = feat.GetGeometryRef()
+            if pid is None or geom is None or geom.IsEmpty():
+                continue
+            geom = geom.Clone()
+            if transform is not None:
+                geom.Transform(transform)
+            out = ogr.Feature(mem_layer.GetLayerDefn())
+            out.SetGeometry(geom)
+            out.SetField("pid_tmp", pid)
+            mem_layer.CreateFeature(out)
+            polygon_ids.add(pid)
+
+        if 0 in polygon_ids:
+            raise ValueError("Il valore 0 non e' ammesso come id dei poligoni (e' riservato allo sfondo).")
+        if not polygon_ids:
+            raise ValueError(f"Nessun poligono con id valido in {polygon_path}.")
+
+        label_ds = gdal.GetDriverByName("MEM").Create("", width, height, 1, gdal.GDT_Int32)
+        label_ds.SetGeoTransform(tuple(geo_transform))
+        if dst_srs is not None:
+            label_ds.SetProjection(dst_srs.ExportToWkt())
+        options = ["ATTRIBUTE=pid_tmp"]
+        if all_touched:
+            options.append("ALL_TOUCHED=TRUE")
+        gdal.RasterizeLayer(label_ds, [1], mem_layer, options=options)
+        labels = label_ds.GetRasterBand(1).ReadAsArray().ravel()
+        return labels, polygon_ids
+    finally:
+        label_ds = None
+        mem_vector = None
+        poly_ds = None
+
+def _mean_per_polygon(
+    series: np.ndarray, labels: np.ndarray, nodata: Optional[float]
+) -> Tuple[Dict[int, int], np.ndarray]:
+    """Media per poligono e per istante, senza cicli sui poligoni. Restituisce ({id: colonna}, medie[T, N])."""
+    pixel_idx = np.flatnonzero(labels)
+    if pixel_idx.size == 0:
+        raise ValueError(
+            "Nessun pixel della serie cade dentro i poligoni: controllare geo_transform e projection."
+        )
+    unique_ids, poly_idx = np.unique(labels[pixel_idx], return_inverse=True)
+    poly_idx = poly_idx.ravel()
+    n_poly = unique_ids.size
+    col_of_id = {int(i): k for k, i in enumerate(unique_ids)}
+
+    n_t = series.shape[0]
+    means = np.full((n_t, n_poly), np.nan, dtype=np.float64)
+    for t in range(n_t):
+        values = series[t].ravel()[pixel_idx].astype(np.float64)
+        valid = np.isfinite(values)
+        if nodata is not None:
+            valid &= values != nodata
+        counts = np.bincount(poly_idx[valid], minlength=n_poly)
+        sums = np.bincount(poly_idx[valid], weights=values[valid], minlength=n_poly)
+        np.divide(sums, counts, out=means[t], where=counts > 0)
+    return col_of_id, means
+
+
+def _set_means(feat: ogr.Feature, field_names: Sequence[str], means: np.ndarray, col: Optional[int]) -> None:
+    for t, name in enumerate(field_names):
+        value = means[t, col] if col is not None else np.nan
+        if np.isnan(value):
+            feat.SetFieldNull(name)
+        else:
+            feat.SetField(name, float(value))
+
+
+def _write_in_place(
+    path: str,
+    id_by_fid: Dict[int, Optional[int]],
+    field_names: Sequence[str],
+    means: np.ndarray,
+    col_of_id: Dict[int, int],
+) -> int:
+    """Aggiunge i campi al file esistente. Gli id arrivano da id_by_fid, non da GetField."""
+    ds = gdal.OpenEx(path, gdal.OF_VECTOR | gdal.OF_UPDATE)
+    n_without_polygon = 0
+    try:
+        layer = ds.GetLayer(0)
+        if not layer.TestCapability(ogr.OLCCreateField):
+            raise RuntimeError(
+                f"Il driver {ds.GetDriver().ShortName} non puo' aggiungere campi a un file esistente: "
+                "usare .gpkg o .shp oppure indicare output_path."
+            )
+        for name in field_names:
+            layer.CreateField(ogr.FieldDefn(name, ogr.OFTReal))
+
+        use_transaction = ds.TestCapability(ogr.ODsCTransactions)
+        if use_transaction:
+            ds.StartTransaction()
+        for fid, pid in id_by_fid.items():
+            feat = layer.GetFeature(fid)
+            col = col_of_id.get(pid) if pid is not None else None
+            if col is None:
+                n_without_polygon += 1
+            _set_means(feat, field_names, means, col)
+            layer.SetFeature(feat)
+        if use_transaction:
+            ds.CommitTransaction()
+    finally:
+        ds = None  # chiude il dataset e scrive i dati su disco
+    return n_without_polygon
+
+
+def _write_copy(
+    centroid_path: str,
+    output_path: str,
+    driver_name: str,
+    id_field: str,
+    id_by_fid: Dict[int, Optional[int]],
+    field_names: Sequence[str],
+    means: np.ndarray,
+    col_of_id: Dict[int, int],
+) -> int:
+    """
+    Crea output_path con schema esplicito: campi originali + campi nuovi. Se l'id nel file
+    originale era solo la colonna FID, viene scritto come campo intero normale, cosi'
+    che i passi successivi lo possano leggere con GetField.
+    """
+    src_ds = gdal.OpenEx(centroid_path, gdal.OF_VECTOR | gdal.OF_READONLY)
+    dst_ds = None
+    n_without_polygon = 0
+    try:
+        src_layer = src_ds.GetLayer(0)
+        src_defn = src_layer.GetLayerDefn()
+
+        driver = ogr.GetDriverByName(driver_name)
+        os.makedirs(os.path.dirname(os.path.abspath(output_path)), exist_ok=True)
+        if os.path.exists(output_path):
+            driver.DeleteDataSource(output_path)
+        dst_ds = driver.CreateDataSource(output_path)
+        dst_layer = dst_ds.CreateLayer(
+            src_layer.GetName(), srs=src_layer.GetSpatialRef(), geom_type=src_defn.GetGeomType()
+        )
+
+        for i in range(src_defn.GetFieldCount()):
+            dst_layer.CreateField(src_defn.GetFieldDefn(i))
+        id_is_regular_field = src_defn.GetFieldIndex(id_field) >= 0
+        if not id_is_regular_field:
+            dst_layer.CreateField(ogr.FieldDefn(id_field, ogr.OFTInteger64))
+        for name in field_names:
+            dst_layer.CreateField(ogr.FieldDefn(name, ogr.OFTReal))
+        dst_defn = dst_layer.GetLayerDefn()
+
+        use_transaction = dst_ds.TestCapability(ogr.ODsCTransactions)
+        if use_transaction:
+            dst_ds.StartTransaction()
+        for src_feat in src_layer:
+            pid = id_by_fid.get(src_feat.GetFID())
+            col = col_of_id.get(pid) if pid is not None else None
+            if col is None:
+                n_without_polygon += 1
+            dst_feat = ogr.Feature(dst_defn)
+            dst_feat.SetFrom(src_feat)  # geometria e campi con lo stesso nome
+            if not id_is_regular_field and pid is not None:
+                dst_feat.SetField(id_field, pid)
+            _set_means(dst_feat, field_names, means, col)
+            dst_layer.CreateFeature(dst_feat)
+        if use_transaction:
+            dst_ds.CommitTransaction()
+    finally:
+        dst_ds = None  # chiude il dataset e scrive i dati su disco
+        src_ds = None
+    return n_without_polygon
 
 def mask_to_vectors(
     mask: np.ndarray,
@@ -195,77 +451,59 @@ def add_polygon_time_series_means(
     all_touched: bool = False,
 ) -> str:
     """
-    For each polygon, compute the mean of every image of a time series inside the
-    polygon area, and store the values as fields of the matching centroid point.
+    Per ogni poligono calcola la media di ciascuna immagine della serie temporale
+    dentro il poligono e la scrive come campo nel centroide corrispondente.
 
     Parameters
     ----------
-    polygon_path : str
-        Polygon file generated by mask_to_vectors (fields 'id' and 'area').
-    centroid_path : str
-        Point file generated by mask_to_vectors (same 'id' values as the polygons).
+    polygon_path, centroid_path : str
+        File generati da mask_to_vectors (.gpkg, .shp o .geojson). Il campo id_field
+        puo' essere un campo normale oppure la colonna FID del layer.
     series : np.ndarray
-        Time series with shape (T, H, W).
-    geo_transform : sequence of 6 floats
-        GDAL geotransform of the images (all images share the same grid).
-    projection : str or None
-        CRS of the images (WKT, "EPSG:25832", ...). If it differs from the CRS of
-        the polygons, the polygons are reprojected in memory before the computation.
+        Serie temporale con forma (T, H, W).
+    geo_transform, projection :
+        Georeferenziazione delle immagini (stessa griglia per tutte).
     output_path : str, optional
-        If given, the centroid file is first copied here and the fields are added to
-        the copy. If None, centroid_path is modified in place.
-    id_field : str, optional
-        Field linking polygons and centroids (default "id"). Values must be integers
-        different from 0.
+        Se indicato, il file dei centroidi viene copiato qui con i nuovi campi; se None
+        viene modificato centroid_path (solo per driver che permettono di aggiungere campi).
+    id_field : str
+        Campo che lega poligoni e centroidi (default "id"), intero e diverso da 0.
     field_names : sequence of str, optional
-        Names of the T new fields, one per image. Default: "mean_0", "mean_1", ...
-        (zero-padded). For Shapefile outputs the names must be at most 10 characters.
+        Nomi dei T nuovi campi (default "mean_0", "mean_1", ...). Per .shp max 10 caratteri.
     nodata : float, optional
-        Value to ignore in the images, in addition to NaN/inf.
-    all_touched : bool, optional
-        If True, a pixel is assigned to a polygon when it touches it; if False
-        (default) only when its centre is inside. With the same grid used to create
-        the polygons, the default selects exactly the original pixels.
+        Valore da ignorare nelle immagini, oltre a NaN/inf.
+    all_touched : bool
+        Se True un pixel e' assegnato al poligono quando lo tocca, non solo se il centro e' dentro.
 
     Returns
     -------
     str
-        Path of the centroid file with the new fields. Polygons without valid
-        pixels get NULL values.
+        Path del file dei centroidi con i nuovi campi (NULL dove non ci sono pixel validi).
     """
-    # --- Input validation ----------------------------------------------------------
+    # --- Validazione ----------------------------------------------------------------
     if not isinstance(series, np.ndarray) or series.ndim != 3:
-        raise ValueError("series must be a numpy array with shape (T, H, W).")
+        raise ValueError("series deve essere un array numpy con forma (T, H, W).")
     n_t, height, width = series.shape
     if n_t == 0 or height == 0 or width == 0:
-        raise ValueError("series is empty.")
+        raise ValueError("series e' vuota.")
     if len(geo_transform) != 6:
-        raise ValueError("geo_transform must contain 6 values.")
+        raise ValueError("geo_transform deve contenere 6 valori.")
     if geo_transform[2] != 0 or geo_transform[4] != 0:
-        raise ValueError("Rotated geotransforms are not supported.")
+        raise ValueError("Geotransform ruotati non supportati.")
 
     if field_names is None:
         pad = len(str(n_t - 1))
         field_names = [f"mean_{i:0{pad}d}" for i in range(n_t)]
     field_names = list(field_names)
     if len(field_names) != n_t:
-        raise ValueError(f"field_names has {len(field_names)} items but the series has T={n_t} images.")
-    if len(set(n.lower() for n in field_names)) != n_t or any(not n for n in field_names):
-        raise ValueError("field_names must be non-empty and unique (case-insensitive).")
+        raise ValueError(f"field_names ha {len(field_names)} elementi ma la serie ha T={n_t} immagini.")
+    if len({n.lower() for n in field_names}) != n_t or any(not n for n in field_names):
+        raise ValueError("field_names deve contenere nomi non vuoti e univoci (senza distinzione tra maiuscole e minuscole).")
 
-    # Checks on the centroid file before any heavy computation or file creation
-    centroid_ds = gdal.OpenEx(centroid_path, gdal.OF_VECTOR | gdal.OF_READONLY)
-    centroid_defn = centroid_ds.GetLayer(0).GetLayerDefn()
-    existing_fields = {centroid_defn.GetFieldDefn(i).GetName().lower()
-                       for i in range(centroid_defn.GetFieldCount())}
-    source_driver = centroid_ds.GetDriver().ShortName
-    centroid_ds = None
-
-    if id_field.lower() not in existing_fields:
-        raise ValueError(f"Field '{id_field}' not found in {centroid_path}.")
+    id_by_fid, existing_fields, source_driver = _read_centroid_info(centroid_path, id_field)
     clashes = [n for n in field_names if n.lower() in existing_fields]
     if clashes:
-        raise ValueError(f"Field names already present in {centroid_path}: {clashes}.")
+        raise ValueError(f"Nomi di campo gia' presenti in {centroid_path}: {clashes}.")
 
     in_place = output_path is None or os.path.abspath(output_path) == os.path.abspath(centroid_path)
     if in_place:
@@ -273,130 +511,298 @@ def add_polygon_time_series_means(
     else:
         ext = os.path.splitext(output_path)[1].lower()
         if ext not in _DRIVER_BY_EXTENSION:
-            raise ValueError(f"Unsupported extension '{ext}' for {output_path}.")
+            raise ValueError(f"Estensione '{ext}' non supportata per {output_path}.")
         target_path, target_driver = output_path, _DRIVER_BY_EXTENSION[ext]
     if target_driver == "ESRI Shapefile":
         too_long = [n for n in field_names if len(n) > 10]
         if too_long:
-            raise ValueError(f"Shapefile field names must be at most 10 characters: {too_long}.")
+            raise ValueError(f"I nomi dei campi di uno Shapefile possono avere al massimo 10 caratteri: {too_long}.")
 
-    dst_srs = None
-    if projection:
-        dst_srs = osr.SpatialReference()
-        dst_srs.SetFromUserInput(projection)
-        dst_srs.SetAxisMappingStrategy(osr.OAMS_TRADITIONAL_GIS_ORDER)
-
-    # --- Rasterize the polygon ids on the grid of the series ----------------------
-    poly_ds = gdal.OpenEx(polygon_path, gdal.OF_VECTOR | gdal.OF_READONLY)
-    source = poly_ds
-    label_ds = None
-    try:
-        lyr = poly_ds.GetLayer(0)
-        if lyr.GetLayerDefn().GetFieldIndex(id_field) < 0:
-            raise ValueError(f"Field '{id_field}' not found in {polygon_path}.")
-
-        poly_srs = lyr.GetSpatialRef()
-        if dst_srs is not None and poly_srs is not None:
-            if not poly_srs.IsSame(dst_srs):
-                logger.info("Reprojecting polygons to the CRS of the time series.")
-                source = gdal.VectorTranslate("", poly_ds, format="Memory", dstSRS=dst_srs.ExportToWkt())
-                lyr = source.GetLayer(0)
-        elif dst_srs is not None and poly_srs is None:
-            logger.warning("Polygons have no CRS: assumed to be in the CRS of the time series.")
-
-        polygon_ids = {int(f.GetField(id_field)) for f in lyr if f.GetField(id_field) is not None}
-        lyr.ResetReading()
-
-        label_ds = gdal.GetDriverByName("MEM").Create("", width, height, 1, gdal.GDT_Int32)
-        label_ds.SetGeoTransform(tuple(geo_transform))
-        if dst_srs is not None:
-            label_ds.SetProjection(dst_srs.ExportToWkt())
-        options = [f"ATTRIBUTE={id_field}"]
-        if all_touched:
-            options.append("ALL_TOUCHED=TRUE")
-        gdal.RasterizeLayer(label_ds, [1], lyr, options=options)
-        labels = label_ds.GetRasterBand(1).ReadAsArray().ravel()
-    finally:
-        label_ds = None
-        source = None
-        poly_ds = None
-
-    # --- Mean per polygon and per time step (no per-polygon loops) -----------------
-    pixel_idx = np.flatnonzero(labels)
-    if pixel_idx.size == 0:
-        raise ValueError(
-            "No pixel of the series falls inside the polygons: check geo_transform and projection."
-        )
-    unique_ids, poly_idx = np.unique(labels[pixel_idx], return_inverse=True)
-    poly_idx = poly_idx.ravel()
-    n_poly = unique_ids.size
-    col_of_id = {int(i): k for k, i in enumerate(unique_ids)}
+    # --- Calcolo --------------------------------------------------------------------
+    labels, polygon_ids = _rasterize_polygon_ids(
+        polygon_path, id_field, height, width, geo_transform, projection, all_touched
+    )
+    col_of_id, means = _mean_per_polygon(series, labels, nodata)
 
     missing = polygon_ids - set(col_of_id)
     if missing:
         logger.warning(
-            "%d polygon(s) contain no pixel of the series and will get NULL values "
-            "(try all_touched=True or check the grid): ids %s",
+            "%d poligono/i non contengono nessun pixel della serie e avranno valori NULL "
+            "(provare all_touched=True o controllare la griglia): id %s",
             len(missing), sorted(missing)[:10],
         )
 
-    means = np.full((n_t, n_poly), np.nan, dtype=np.float64)
-    for t in range(n_t):
-        values = series[t].ravel()[pixel_idx].astype(np.float64)
-        valid = np.isfinite(values)
-        if nodata is not None:
-            valid &= values != nodata
-        counts = np.bincount(poly_idx[valid], minlength=n_poly)
-        sums = np.bincount(poly_idx[valid], weights=values[valid], minlength=n_poly)
-        np.divide(sums, counts, out=means[t], where=counts > 0)
-    mean_velocity = np.mean(means,axis=0,keepdims=True)
-    means = np.concatenate([mean_velocity,means], axis=0)
-    # --- Write the fields into the centroid file ----------------------------------
-    if not in_place:
-        os.makedirs(os.path.dirname(os.path.abspath(output_path)), exist_ok=True)
-        if os.path.exists(output_path):
-            gdal.GetDriverByName(target_driver).Delete(output_path)
-        copy_ds = gdal.VectorTranslate(output_path, centroid_path, format=target_driver)
-        copy_ds = None
-
-    ds = gdal.OpenEx(target_path, gdal.OF_VECTOR | gdal.OF_UPDATE)
-    try:
-        lyr = ds.GetLayer(0)
-        if not lyr.TestCapability(ogr.OLCCreateField):
-            raise RuntimeError(
-                f"The driver {target_driver} cannot add fields to an existing file: use .gpkg or .shp."
-            )
-        field_names.insert(0,"mean_velocity")
-        for name in field_names:
-            lyr.CreateField(ogr.FieldDefn(name, ogr.OFTReal))
-
-        # Collect FIDs first: updating features while iterating can be unsafe on some drivers
-        fids = [f.GetFID() for f in lyr]
-        lyr.ResetReading()
-
-        n_without_polygon = 0
-        lyr.StartTransaction()
-        for fid in fids:
-            feat = lyr.GetFeature(fid)
-            pid = feat.GetField(id_field)
-            col = col_of_id.get(int(pid)) if pid is not None else None
-            if col is None:
-                n_without_polygon += 1
-            for t, name in enumerate(field_names):
-                value = means[t, col] if col is not None else np.nan
-                if np.isnan(value):
-                    feat.SetFieldNull(name)
-                else:
-                    feat.SetField(name, float(value))
-            lyr.SetFeature(feat)
-        lyr.CommitTransaction()
-    finally:
-        ds = None  # close the dataset to flush data to disk
+    # --- Scrittura ------------------------------------------------------------------
+    if in_place:
+        n_without_polygon = _write_in_place(target_path, id_by_fid, field_names, means, col_of_id)
+    else:
+        n_without_polygon = _write_copy(
+            centroid_path, target_path, target_driver, id_field, id_by_fid, field_names, means, col_of_id
+        )
 
     if n_without_polygon:
-        logger.warning("%d centroid(s) have no matching polygon: fields set to NULL.", n_without_polygon)
-    logger.info("Added %d fields to %d centroids in %s.", n_t, len(fids), target_path)
+        logger.warning("%d centroide/i senza poligono corrispondente: campi impostati a NULL.", n_without_polygon)
+    logger.info("Aggiunti %d campi a %d centroidi in %s.", n_t, len(id_by_fid), target_path)
     return target_path
+
+
+def _round_coords(coords, decimals: Optional[int]):
+    """Arrotonda ricorsivamente le coordinate di una geometria GeoJSON."""
+    if decimals is None:
+        return coords
+    if isinstance(coords, (list, tuple)):
+        return [_round_coords(c, decimals) for c in coords]
+    return round(float(coords), decimals)
+
+
+def _geometry_to_geojson(geom: ogr.Geometry, decimals: Optional[int]) -> dict:
+    geojson = json.loads(geom.ExportToJson())
+    geojson["coordinates"] = _round_coords(geojson["coordinates"], decimals)
+    return geojson
+
+
+def _read_points_with_means(path: str, id_field: str, field_names: Sequence[str],
+                            coord_decimals: Optional[int]) -> Dict[int, Tuple[dict, np.ndarray]]:
+    """Legge un file di centroidi e restituisce {id: (punto GeoJSON, medie[T])}."""
+    result = {}
+    ds = gdal.OpenEx(path, gdal.OF_VECTOR | gdal.OF_READONLY)
+    try:
+        layer = ds.GetLayer(0)
+        for feat in layer:
+            pid = _feature_id(feat, layer, id_field)
+            if pid is None:
+                continue
+            values = np.array(
+                [feat.GetField(n) if feat.IsFieldSetAndNotNull(n) else np.nan for n in field_names],
+                dtype=np.float64,
+            )
+            result[pid] = (_geometry_to_geojson(feat.GetGeometryRef(), coord_decimals), values)
+    finally:
+        ds = None
+    return result
+
+
+def _read_polygons(path: str, id_field: str, coord_decimals: Optional[int]) -> Dict[int, dict]:
+    """Legge il file dei poligoni e restituisce {id: poligono GeoJSON}."""
+    result = {}
+    ds = gdal.OpenEx(path, gdal.OF_VECTOR | gdal.OF_READONLY)
+    try:
+        layer = ds.GetLayer(0)
+        for feat in layer:
+            pid = _feature_id(feat, layer, id_field)
+            if pid is None:
+                continue
+            result[pid] = _geometry_to_geojson(feat.GetGeometryRef(), coord_decimals)
+    finally:
+        ds = None
+    return result
+
+
+def _read_polygons(path: str, id_field: str, coord_decimals: Optional[int]) -> Dict[int, dict]:
+    """Legge il file dei poligoni e restituisce {id: poligono GeoJSON}."""
+    result = {}
+    ds = gdal.OpenEx(path, gdal.OF_VECTOR | gdal.OF_READONLY)
+    try:
+        for feat in ds.GetLayer(0):
+            result[int(feat.GetField(id_field))] = _geometry_to_geojson(
+                feat.GetGeometryRef(), coord_decimals
+            )
+    finally:
+        ds = None
+    return result
+
+
+def _linear_velocity(years: np.ndarray, values: np.ndarray) -> Optional[float]:
+    """Velocita' media mensile (unità / mese), ignorando i NaN."""
+    valid = np.isfinite(values)
+    if valid.sum() < 2 or np.ptp(years[valid]) == 0:
+        return None
+    return float(np.sum(values[valid])/(valid.sum()*4))#(np.polyfit(years[valid], values[valid], 1)[0])
+
+
+def build_displacement_points(
+    polygon_path: str,
+    centroid_path: str,
+    vertical_series: np.ndarray,
+    ew_series: np.ndarray,
+    dates: Sequence[str],
+    geo_transform: Sequence[float],
+    projection: Optional[str],
+    output_path: str,
+    name: Optional[str] = None,
+    vertical_unit: str = "mm",
+    ew_unit: str = "mm",
+    vertical_scale: float = 1.0,
+    ew_scale: float = 1.0,
+    area_ids: Optional[Mapping[int, int]] = None,
+    id_field: str = "id",
+    nodata: Optional[float] = None,
+    all_touched: bool = False,
+    date_format: str = "%Y%m%d",
+    decimals: Optional[int] = 3,
+    coord_decimals: Optional[int] = 6,
+    include_crs: bool = False,
+    indent: Optional[int] = 2,
+) -> str:
+    """
+    Crea un file GeoJSON puntuale con la serie temporale di spostamento verticale ed
+    est-ovest per ogni poligono trovato da mask_to_vectors.
+
+    Per ogni poligono vengono scritte due feature (component "vertical" ed "ew"), nel
+    punto del baricentro, con le proprietà: fid, area_id, component, unit,
+    mean_velocity, un campo per ogni data e geometry (poligono in formato GeoJSON).
+
+    Parameters
+    ----------
+    polygon_path, centroid_path : str
+        File generati da mask_to_vectors.
+    vertical_series, ew_series : np.ndarray
+        Serie temporali con forma (T, H, W), sulla stessa griglia.
+    dates : sequence of str
+        T date, una per immagine (es. "20190102"). Diventano i nomi dei campi.
+    geo_transform, projection :
+        Georeferenziazione delle serie (come per add_polygon_time_series_means).
+    output_path : str
+        File GeoJSON di output.
+    name : str, optional
+        Nome della FeatureCollection (default: nome del file di output).
+    vertical_unit, ew_unit : str
+        Unità scritte nel campo "unit".
+    vertical_scale, ew_scale : float
+        Fattori moltiplicativi applicati alle medie, per convertire le unità dei dati
+        in quelle dichiarate (es. dati in metri e unit "cm" -> scale 100).
+    area_ids : mapping, optional
+        {fid del poligono: area_id}. Se None, area_id coincide con fid.
+    id_field : str
+        Campo che lega poligoni e centroidi (default "id").
+    nodata : float, optional
+        Valore da ignorare nelle immagini (oltre a NaN/inf).
+    all_touched : bool
+        Vedi add_polygon_time_series_means.
+    date_format : str
+        Formato di parsing di `dates`, usato per calcolare mean_velocity.
+    decimals : int or None
+        Cifre decimali per spostamenti e velocità (None = nessun arrotondamento).
+    coord_decimals : int or None
+        Cifre decimali per le coordinate.
+    include_crs : bool
+        Se True aggiunge il membro "crs" (urn OGC) quando il CRS ha un codice EPSG.
+    indent : int or None
+        Indentazione del JSON (None = file compatto, più leggero).
+
+    Returns
+    -------
+    str
+        Path del file GeoJSON creato.
+
+    Notes
+    -----
+    mean_velocity è la pendenza della retta di regressione lineare (minimi quadrati)
+    degli spostamenti rispetto al tempo, espressa in unità/anno (unit / year).
+    """
+    # --- Validazione ---------------------------------------------------------------
+    for label, arr in (("vertical_series", vertical_series), ("ew_series", ew_series)):
+        if not isinstance(arr, np.ndarray) or arr.ndim != 3:
+            raise ValueError(f"{label} deve essere un array numpy con forma (T, H, W).")
+    if vertical_series.shape != ew_series.shape:
+        raise ValueError(
+            f"vertical_series {vertical_series.shape} ed ew_series {ew_series.shape} "
+            "devono avere la stessa forma."
+        )
+    n_t = vertical_series.shape[0]
+    dates = [str(d) for d in dates]
+    if len(dates) != n_t:
+        raise ValueError(f"dates contiene {len(dates)} elementi ma la serie ha T={n_t} immagini.")
+    if len(set(dates)) != n_t:
+        raise ValueError("dates contiene valori duplicati.")
+    try:
+        parsed = [datetime.strptime(d, date_format) for d in dates]
+    except ValueError as exc:
+        raise ValueError(f"Data non valida rispetto al formato '{date_format}': {exc}") from exc
+    t0 = min(parsed)
+    years = np.array([(d - t0).days / 365.25 for d in parsed])
+
+    components = [
+        ("vertical", vertical_series, vertical_unit, float(vertical_scale)),
+        ("ew", ew_series, ew_unit, float(ew_scale)),
+    ]
+
+    # --- Medie per poligono (riuso di add_polygon_time_series_means) ---------------
+    internal_names = [f"t{i}" for i in range(n_t)]
+    means_by_comp: Dict[str, Dict[int, Tuple[dict, np.ndarray]]] = {}
+    with tempfile.TemporaryDirectory() as tmp_dir:
+        for comp, series, _, _ in components:
+            tmp_path = os.path.join(tmp_dir, f"{comp}.gpkg")
+            add_polygon_time_series_means(
+                polygon_path, centroid_path, series, geo_transform, projection,
+                output_path=tmp_path, field_names=internal_names,
+                nodata=nodata, all_touched=all_touched,
+            )
+            means_by_comp[comp] = _read_points_with_means(
+                tmp_path, id_field, internal_names, coord_decimals
+            )
+
+    polygons = _read_polygons(polygon_path, id_field, coord_decimals)
+    points = {pid: pt for pid, (pt, _) in means_by_comp["vertical"].items()}
+
+    missing = sorted(set(polygons) - set(points))
+    if missing:
+        logger.warning("%d poligoni senza centroide corrispondente, ignorati: %s", len(missing), missing[:10])
+
+    def _clean(value: Optional[float]) -> Optional[float]:
+        if value is None or not np.isfinite(value):
+            return None
+        return round(float(value), decimals) if decimals is not None else float(value)
+
+    # --- Costruzione delle feature -------------------------------------------------
+    features: List[dict] = []
+    for fid in sorted(set(polygons) & set(points)):
+        for comp, _, unit, scale in components:
+            values = means_by_comp[comp][fid][1] * scale
+            props = {
+                "fid": fid,
+                "area_id": int(area_ids.get(fid, fid)) if area_ids else fid,
+                "component": comp,
+                "unit": unit,
+                "mean_velocity": _clean(_linear_velocity(years, values)),
+            }
+            for date, value in zip(dates, values):
+                props[date] = _clean(value)
+            props["geometry"] = polygons[fid]
+
+            features.append({
+                "type": "Feature",
+                "id": f"area_{fid}_{comp}",
+                "geometry": points[fid],
+                "properties": props,
+            })
+
+    collection = {
+        "type": "FeatureCollection",
+        "name": name or os.path.splitext(os.path.basename(output_path))[0],
+    }
+    if include_crs:
+        if projection:
+            srs = osr.SpatialReference()
+            srs.SetFromUserInput(projection)
+            code, authority = srs.GetAuthorityCode(None), srs.GetAuthorityName(None)
+            if code and authority:
+                collection["crs"] = {
+                    "type": "name",
+                    "properties": {"name": f"urn:ogc:def:crs:{authority}::{code}"},
+                }
+            else:
+                logger.warning("Il CRS non ha un codice di autorità: membro 'crs' non scritto.")
+        else:
+            logger.warning("projection è None: membro 'crs' non scritto.")
+    collection["features"] = features
+
+    os.makedirs(os.path.dirname(os.path.abspath(output_path)), exist_ok=True)
+    with open(output_path, "w", encoding="utf-8") as f:
+        json.dump(collection, f, indent=indent, allow_nan=False)
+
+    logger.info("Scritte %d feature (%d aree) in %s.", len(features), len(features) // 2, output_path)
+    return output_path
 
 def _configure_logging() -> None:
     """Configura un logger unico (console) invece di alternare print()/logging.
@@ -607,7 +1013,7 @@ def main(config):
         logger.info('Threshold for normal data: {}'.format(th))
         #save on json file
         threshold_path = os.path.join(result_path, "threshold.json")
-        thresh_dict = {"threshold":th.tolist()}
+        thresh_dict = {"threshold":th[:2].tolist()}
         with open(threshold_path, "w") as f:
             json.dump(thresh_dict, f)
         proj.log_artifact(name="threshold", kind="artifact", source=threshold_path)
@@ -619,6 +1025,8 @@ def main(config):
         with open(threshold_path, "r") as f:
             thresh_dict = json.load(f)
         th = thresh_dict["threshold"]
+        # th_v = np.array(thresh_dict["threshold_verticale"],dtype=np.float32)
+        # th_h = np.array(thresh_dict["threshold_verticale"],dtype=np.float32)
 
     logger.info("Processing image time series")
     buffer = patch_size//3
@@ -701,28 +1109,42 @@ def main(config):
         return
     else:
         field_names = [dates[-8:] for dates in list_feature_path]
-        centroid_path_ver = add_polygon_time_series_means(
+        # centroid_path_ver = add_polygon_time_series_means(
+        #     polygon_path=polygon_path,
+        #     centroid_path=centroid_path,
+        #     series=imageTS[:,0,:,:],
+        #     geo_transform=gt,
+        #     projection=projection,
+        #     output_path=os.path.join(result_path,f"anomaly_map_centroid_{start_date}_{end_date}_vertical.geojson"),
+        #     field_names=field_names,
+        #     all_touched=False
+        # )
+        # centroid_path_ew = add_polygon_time_series_means(
+        #         polygon_path=polygon_path,
+        #         centroid_path=centroid_path,
+        #         series=imageTS[:,1,:,:],
+        #         geo_transform=gt,
+        #         projection=projection,
+        #         output_path=os.path.join(result_path,f"anomaly_map_centroid_{start_date}_{end_date}_ew.geojson"),
+        #         field_names=field_names,
+        #         all_touched=False
+        #     )
+        output_path = build_displacement_points(
             polygon_path=polygon_path,
             centroid_path=centroid_path,
-            series=imageTS[:,0,:,:],
+            vertical_series=imageTS[:,0,:,:],
+            ew_series=imageTS[:,1,:,:],
+            dates=field_names,
             geo_transform=gt,
             projection=projection,
-            output_path=os.path.join(result_path,f"anomaly_map_centroid_{start_date}_{end_date}_vertical.geojson"),
-            field_names=field_names,
-            all_touched=False
+            output_path=os.path.join(result_path,f"anomaly_map_{start_date}_{end_date}.geojson"),
+            vertical_unit="mm",vertical_scale=1000,
+            ew_unit="mm",ew_scale=1000,
+            all_touched=False,
+            include_crs=True
         )
-        centroid_path_ew = add_polygon_time_series_means(
-                polygon_path=polygon_path,
-                centroid_path=centroid_path,
-                series=imageTS[:,1,:,:],
-                geo_transform=gt,
-                projection=projection,
-                output_path=os.path.join(result_path,f"anomaly_map_centroid_{start_date}_{end_date}_ew.geojson"),
-                field_names=field_names,
-                all_touched=False
-            )
         logger.info("Salvataggio artefatto")
-        upload_artifact(artifact_name="05_outputs", project_name=proj_name, src_path=result_path)
+        upload_artifact(artifact_name="05_outputs", project_name=proj_name, src_path=output_path)
 
 if __name__ == "__main__":
     _configure_logging()
