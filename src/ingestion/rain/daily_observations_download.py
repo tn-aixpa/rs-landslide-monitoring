@@ -141,7 +141,7 @@ def _download_trentino_archive(
         response.raise_for_status()
         df = pd.read_parquet(io.BytesIO(response.content))
 
-        df = df[df["code"] == "10.00"]  # Rain code
+        df = df[df["code"] == "10.00"]  # Rain sensor code
         df = df[df["quality"].isin([1, 2, 3, 145])]  # 145 is teletransmission
         # Make days line up
         df["time"] = df["time"].dt.tz_convert("Europe/Rome")

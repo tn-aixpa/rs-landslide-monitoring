@@ -11,7 +11,7 @@ python daily_observations_download.py --data-dir=/project/data  --date-from=15/0
 The second is `daily_rain_interpolation.py` which interpolates daily grids of rainfall over the province, outputting an aggregated geotiff over the period.
 An example of usage:
 ```sh
-python daily_rain_interpolation.py --data-dir=/project/data --observations-file=/tmp/rain_15_06_2026_to_15_10_2026.csv --observations-file=/tmp/rain_15_06_2026_to_15_10_2026.tif
+python daily_rain_interpolation.py --data-dir=/project/data --observations-file=/tmp/rain_15_06_2026_to_15_10_2026.csv --aggregate-output-file=/some/output/my_aggregate.tif
 ```
 
 The following datasets are required and placed in the project data directory specified by the `--data-dir` argument.
