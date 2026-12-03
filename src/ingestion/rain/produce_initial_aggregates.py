@@ -1,15 +1,18 @@
-import sys
 import os
-import argparse
 import subprocess
+import sys
 from datetime import date
 from pathlib import Path
 
 import digitalhub as dh
+from setup_logging import setup_logging
+
 
 def running_on_digital_hub():
     return os.environ.get("DHCORE_ENDPOINT") is not None
 
+
+logger = setup_logging(prefix="[RS-RAIN]" if running_on_digital_hub() else None)
 
 def add_months(sourcedate, months):
     month = sourcedate.month - 1 + months
@@ -34,18 +37,11 @@ def add_months(sourcedate, months):
     )
     return date(year, month, day)
 
-
-# DATA_DIR = "/home/jfleming/Documents/rs-landslide-monitoring/data2"
-SRC_DIR = Path("/home/jfleming/Documents/rs-landslide-monitoring/src/ingestion/rain")
-OUTPUT_DIR = Path(
-    "/home/jfleming/Documents/rs-landslide-monitoring/data2/output/interpolated_daily_output"
-)
-
-def main(data_location: str, output_dir:str, start_str="2020_01_01", end_str="2021_12_23", project_name: str | None = None):
+def main(data_location: str, output_dir:str, start_str="2020_01_01", end_str="2021_12_23", project_name: str | None = None, input_artifact_name:str | None = None):
     """
 
     Args:
-        data_location (str): _description_
+        data_location (str): e.g. /data on platform. Gets created on node when running on platform.
         output_dir (str): _description_
         start_str (str, optional): _description_. Defaults to "2020_01_01".
         end_str (str, optional): _description_. Defaults to "2021_12_23".
@@ -55,20 +51,30 @@ def main(data_location: str, output_dir:str, start_str="2020_01_01", end_str="20
         ValueError: _description_
     """
     if running_on_digital_hub():
-        # If on digital hub, download 
+        # If on digital hub, download artifact
         if not project_name:
             raise ValueError("project_name must be specified while running on digital hub")
+
+        if not input_artifact_name:
+            raise ValueError("input_artifact_name must be specified while running on digital hub")
+        
         project = dh.get_project(project_name)
-        artifact = project.get_artifact(data_location)
-        DATA_DIR = Path('/data')
-        DATA_DIR.mkdir(exist_ok=True) #folder likely won't exist locally in function runner, so create
-        artifact.download(str(DATA_DIR), overwrite=True)
+        artifact = project.get_artifact(input_artifact_name)
+        DATA_DIR = Path(data_location)
+        DATA_DIR.mkdir(exist_ok=True) # folder likely won't exist locally in function runner, so create
+        artifact.download(str(DATA_DIR), overwrite=True) # don't know if accepts Path instance
+        DATA_DIR = DATA_DIR / data_location # platform weirdness
+        if DATA_DIR.exists():
+            logger.info("Download successful")
+        else:
+            logger.info("Download failed")
+        
     else:
         DATA_DIR = Path(data_location)
         if not DATA_DIR.exists():
             raise ValueError(f"{DATA_DIR} does not exist")
 
-    print("exiting test")
+    logger.info("Exiting test")
     sys.exit(0)
         
     START_DATE = date.fromisoformat(start_str)
@@ -82,15 +88,15 @@ def main(data_location: str, output_dir:str, start_str="2020_01_01", end_str="20
 
         tag = f"{current_start.strftime('%d_%m_%Y')}_to_{current_end.strftime('%d_%m_%Y')}"
         csv_path = f"/tmp/rain_{tag}.csv"
-        tif_path = OUTPUT_DIR / f"rain_{tag}.tif"
+        tif_path = output_dir / f"rain_{tag}.tif"
 
         print(f"\n Processing: {date_from_str} -> {date_to_str}")
-
+        src_dir = Path.cwd()
         # 1. Download daily observations
         subprocess.run(
             [
                 "python",
-                SRC_DIR / "daily_observations_download.py",
+                src_dir / "daily_observations_download.py",
                 f"--data-dir={DATA_DIR}",
                 f"--date-from={date_from_str}",
                 f"--date-to={date_to_str}",
@@ -103,7 +109,7 @@ def main(data_location: str, output_dir:str, start_str="2020_01_01", end_str="20
         subprocess.run(
             [
                 "python",
-                SRC_DIR / "daily_rain_interpolation.py",
+                src_dir / "daily_rain_interpolation.py",
                 f"--data-dir={DATA_DIR}",
                 f"--observations-file={csv_path}",
                 f"--aggregate-output-file={tif_path}",
@@ -115,12 +121,3 @@ def main(data_location: str, output_dir:str, start_str="2020_01_01", end_str="20
 
         if running_on_digital_hub():
             '''TODO: output artifacts here'''
-
-            
-
-if __name__ == '__main__':
-    raise Exception("AHHH")
-    # parser = argparse.ArgumentParser()
-    # parser.add_argument("")
-
-    main()
