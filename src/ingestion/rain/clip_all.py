@@ -1,3 +1,7 @@
+'''
+TODO Delete or rework
+'''
+
 from pathlib import Path
 
 import fiona
