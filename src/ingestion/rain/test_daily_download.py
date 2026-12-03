@@ -1,8 +1,12 @@
 from unittest.mock import MagicMock
 
 from constants import TIME_ZONE
-from ingestion.rain.daily_observations_download import _download_bolzano_date_range, _download_trentino_archive
 from parse_datetime import parse_datetime
+
+from ingestion.rain.daily_observations_download import (
+    _download_bolzano_date_range,
+    _download_trentino_archive,
+)
 
 
 def test_basic_bolzano():
@@ -59,21 +63,25 @@ def test_range_bolzano():
     row2 = df.iloc[1]
     assert row2["precipitation"] == 60
 
+
 def test_range_trentino():
     logger = MagicMock()
 
     mock_response = MagicMock()
     mock_response.status_code = 200
-    
-    with open("/home/jfleming/Documents/rs-landslide-monitoring/src/ingestion/rain/test_data_files/2026-04.parquet", 'rb') as f:
+
+    with open(
+        "/home/jfleming/Documents/rs-landslide-monitoring/src/ingestion/rain/test_data_files/2026-04.parquet",
+        "rb",
+    ) as f:
         bytes = f.read()
-    
+
     mock_response.content = bytes
     mock_response.raise_for_status.return_value = None
 
     mock_session = MagicMock()
     mock_session.get.return_value = mock_response
-    
+
     # response = session.get(url)
     # response.raise_for_status()
     # df = pd.read_parquet(io.BytesIO(response.content))

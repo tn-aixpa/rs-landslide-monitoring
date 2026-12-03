@@ -1,6 +1,7 @@
 """
 Exports time_range_download
 """
+
 import argparse
 import io
 from logging import Logger
@@ -202,7 +203,7 @@ def time_range_download(
     return pd.concat(list_of_dfs, ignore_index=True)
 
 
-if __name__ == '__main__':
+if __name__ == "__main__":
     logger = setup_logging()
     ap = argparse.ArgumentParser()
     ap.add_argument(

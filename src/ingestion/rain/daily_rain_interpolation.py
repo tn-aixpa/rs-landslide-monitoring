@@ -34,8 +34,16 @@ def main():
         required=True,
         help="Folder containing observation data, station data and DEM",
     )
-    ap.add_argument("--observations-file", required=True, help="Full path of CSV output file of daily_observations_download.py")
-    ap.add_argument("--aggregate-output-file", required=True, help="Full output file path for summed aggregate geotiff")
+    ap.add_argument(
+        "--observations-file",
+        required=True,
+        help="Full path of CSV output file of daily_observations_download.py",
+    )
+    ap.add_argument(
+        "--aggregate-output-file",
+        required=True,
+        help="Full output file path for summed aggregate geotiff",
+    )
     ap.add_argument(
         "--n-jobs",
         type=int,
@@ -44,7 +52,9 @@ def main():
     )
 
     debug_group = ap.add_argument_group("debug", "debug options")
-    debug_group.add_argument("--daily-output", action="store_true", help="Output daily interpolated geotiffs")
+    debug_group.add_argument(
+        "--daily-output", action="store_true", help="Output daily interpolated geotiffs"
+    )
     debug_group.add_argument(
         "--geojson",
         action="store_true",
@@ -56,7 +66,7 @@ def main():
 
     daily_observations_file = Path(args.observations_file)
     daily_observations_df = pd.read_csv(daily_observations_file)
-    
+
     daily_observations_df["date"] = parse_datetime(daily_observations_df["date"])
     date_from = daily_observations_df["date"].min()
     date_to = daily_observations_df["date"].max()
@@ -102,28 +112,26 @@ def main():
             monthly_normals=monthly_normals,
             monthly_climatology=monthly_climatology,
             grid=grid,
-            write_output_file=args.daily_output == True
+            write_output_file=args.daily_output == True,
         )
         for date in unique_dates
     )
     # Filter out dry days, fill in occasional nodata regions
     filtered_results = [result for result in results if result is not None]
-    
+
     final_sum = np.nansum(filtered_results, axis=0)
-    '''
+    """
     Some interpolations with very small amounts of rainfall can fail to solve,
     resulting in small regions of nodata within the valid geometry area.
     Treat them as 0, then mask the raster by border geometry again.
-    '''
+    """
     masked_precipitation_raster = run_context.apply_mask_to_np_array(
         final_sum, grid["profile"]["transform"]
     )
 
     profile = grid["profile"].copy()
-    profile.update(
-        dtype=rasterio.float32, count=1, nodata=np.nan, compress="deflate"
-    )
-    
+    profile.update(dtype=rasterio.float32, count=1, nodata=np.nan, compress="deflate")
+
     with rasterio.open(args.aggregate_output_file, "w", **profile) as dst:
         dst.write(masked_precipitation_raster.astype(np.float32), 1)
 

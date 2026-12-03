@@ -137,7 +137,7 @@ def interpolate_single_day_worker(
     monthly_normals: pd.DataFrame,
     monthly_climatology: np.ndarray,
     grid: dict,
-    write_output_file=True
+    write_output_file=True,
 ) -> np.ma.MaskedArray | None:
     logger = (
         setup_logging()
@@ -199,7 +199,9 @@ def interpolate_single_day_worker(
             with rasterio.open(output_path, "w", **profile) as dst:
                 dst.write(masked_precipitation_raster.astype(np.float32), 1)
 
-            logger.info(f"Completed calculations for {date_str}, saved to: {output_path}")
+            logger.info(
+                f"Completed calculations for {date_str}, saved to: {output_path}"
+            )
         else:
             logger.info(f"Completed calculations for: {date_str}")
         return masked_precipitation_raster
