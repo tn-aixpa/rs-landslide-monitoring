@@ -90,7 +90,7 @@ def main(data_location: str, output_dir:str, start_str="2020-01-01", end_str="20
         tif_path = output_dir / f"rain_{tag}.tif"
 
         print(f"\n Processing: {date_from_str} -> {date_to_str}")
-        src_dir = Path.cwd()
+        src_dir = Path(__file__).parent
 
         logger.info("Downloading daily observations")
         subprocess.run(
