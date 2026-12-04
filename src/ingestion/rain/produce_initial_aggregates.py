@@ -64,7 +64,7 @@ def main(data_location: str, output_dir:str, start_str="2020-01-01", end_str="20
         logger.info("Downloading artifact")
         artifact.download(str(DATA_DIR), overwrite=True) # don't know if accepts Path instance
         
-        DATA_DIR = DATA_DIR / data_location # platform weirdness
+        DATA_DIR = DATA_DIR / Path(data_location).name # platform weirdness
         logger.info(f"DATA_DIR is now {DATA_DIR}")
         if DATA_DIR.exists():
             logger.info("Artifact download successful")
