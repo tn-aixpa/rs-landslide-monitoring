@@ -75,7 +75,7 @@ def main(data_location: str, output_dir:str, start_str="2020_01_01", end_str="20
             raise ValueError(f"{DATA_DIR} does not exist")
 
     logger.info("Exiting test")
-    sys.exit(0)
+    return
         
     START_DATE = date.fromisoformat(start_str)
     END_LIMIT = date.fromisoformat(end_str)
