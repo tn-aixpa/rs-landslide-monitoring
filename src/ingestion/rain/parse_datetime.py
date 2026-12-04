@@ -23,7 +23,7 @@ def parse_datetime(
 
     # TODO: dayfirst parameter is redundant here
     if re.search(r"\d{2}:\d{2}:\d{2} \d{2}/\d{2}/\d{4}", to_test):
-        temp = pd.to_datetime(str_or_series, format="%H:%M:%S %d/%m/%Y", dayfirst=True) 
+        temp = pd.to_datetime(str_or_series, format="%H:%M:%S %d/%m/%Y", dayfirst=True)
     elif re.search(r"\d{2}/\d{2}/\d{4}", to_test):
         temp = pd.to_datetime(str_or_series, format="%d/%m/%Y", dayfirst=True)
     elif re.search(r"\d{4}-\d{2}-\d{2}", to_test):
@@ -35,9 +35,7 @@ def parse_datetime(
 
     # TODO: switch to pd.normalize?
     if isinstance(temp, pd.Series):
-        temp = temp.dt.floor(
-            "D"
-        )  # strip off timestamp
+        temp = temp.dt.floor("D")  # strip off timestamp
     else:
         temp = temp.floor("D")
 

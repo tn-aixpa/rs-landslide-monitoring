@@ -25,5 +25,4 @@ scipy==1.15.2
 pyarrow==21.0.0
 
 # Dev dependencies. requirements.txt doesn't have this concept
-matplotlib==3.10.9
 beautifulsoup4==4.15.0

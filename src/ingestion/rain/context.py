@@ -84,7 +84,7 @@ class RunContext:
         if province is None:
             boundary_dataset = (
                 self.data_dir
-                / "region_boundary_reprojected"
+                / "region_boundary_reprojected_buffered"
                 / "boundary_reprojected.shp"
             )
             # Miss off bolzano and austria observations if just considering trentino.

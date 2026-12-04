@@ -1,6 +1,7 @@
 """
 Exports time_range_download
 """
+
 import argparse
 import io
 from logging import Logger
@@ -141,7 +142,7 @@ def _download_trentino_archive(
         response.raise_for_status()
         df = pd.read_parquet(io.BytesIO(response.content))
 
-        df = df[df["code"] == "10.00"]  # Rain code
+        df = df[df["code"] == "10.00"]  # Rain sensor code
         df = df[df["quality"].isin([1, 2, 3, 145])]  # 145 is teletransmission
         # Make days line up
         df["time"] = df["time"].dt.tz_convert("Europe/Rome")
@@ -202,7 +203,7 @@ def time_range_download(
     return pd.concat(list_of_dfs, ignore_index=True)
 
 
-if __name__ == '__main__':
+if __name__ == "__main__":
     logger = setup_logging()
     ap = argparse.ArgumentParser()
     ap.add_argument(
