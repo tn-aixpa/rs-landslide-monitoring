@@ -73,8 +73,8 @@ def main(data_location: str, output_dir:str, start_str="2020-01-01", end_str="20
         DATA_DIR = Path(data_location)
         if not DATA_DIR.exists():
             raise ValueError(f"{DATA_DIR} does not exist")
-
-    Path(output_dir).mkdir(parents=True, exist_ok=True)
+    output_dir = Path(output_dir)
+    output_dir.mkdir(parents=True, exist_ok=True)
 
     START_DATE = date.fromisoformat(start_str)
     END_LIMIT = date.fromisoformat(end_str)
