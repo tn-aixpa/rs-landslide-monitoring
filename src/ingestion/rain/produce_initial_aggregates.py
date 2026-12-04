@@ -1,6 +1,5 @@
 import os
 import subprocess
-import sys
 from datetime import date
 from pathlib import Path
 
@@ -41,7 +40,7 @@ def main(data_location: str, output_dir:str, start_str="2020_01_01", end_str="20
     """
 
     Args:
-        data_location (str): e.g. /data on platform. Gets created on node when running on platform.
+        data_location (str): Where input data are. Or where input datasets are downloaded to from artifact on platform.
         output_dir (str): _description_
         start_str (str, optional): _description_. Defaults to "2020_01_01".
         end_str (str, optional): _description_. Defaults to "2021_12_23".
@@ -62,21 +61,21 @@ def main(data_location: str, output_dir:str, start_str="2020_01_01", end_str="20
         artifact = project.get_artifact(input_artifact_name)
         DATA_DIR = Path(data_location)
         DATA_DIR.mkdir(exist_ok=True) # folder likely won't exist locally in function runner, so create
+        logger.info("Downloading artifact")
         artifact.download(str(DATA_DIR), overwrite=True) # don't know if accepts Path instance
         DATA_DIR = DATA_DIR / data_location # platform weirdness
         if DATA_DIR.exists():
-            logger.info("Download successful")
+            logger.info("Artifact download successful")
         else:
-            logger.info("Download failed")
+            raise FileNotFoundError("Artifact download failed")
         
     else:
         DATA_DIR = Path(data_location)
         if not DATA_DIR.exists():
             raise ValueError(f"{DATA_DIR} does not exist")
 
-    logger.info("Exiting test")
-    return
-        
+    Path(output_dir).mkdir(parents=True, exist_ok=True)
+
     START_DATE = date.fromisoformat(start_str)
     END_LIMIT = date.fromisoformat(end_str)
     current_start = START_DATE
@@ -92,7 +91,8 @@ def main(data_location: str, output_dir:str, start_str="2020_01_01", end_str="20
 
         print(f"\n Processing: {date_from_str} -> {date_to_str}")
         src_dir = Path.cwd()
-        # 1. Download daily observations
+
+        logger.info("Downloading daily observations")
         subprocess.run(
             [
                 "python",
@@ -105,7 +105,7 @@ def main(data_location: str, output_dir:str, start_str="2020_01_01", end_str="20
             check=True,
         )
 
-        # 2. Rain interpolation (Assumes --output-file for the output geotiff flag)
+        logger.info("Interpolating output")
         subprocess.run(
             [
                 "python",
@@ -118,6 +118,6 @@ def main(data_location: str, output_dir:str, start_str="2020_01_01", end_str="20
         )
 
         current_start = current_end
-
+        logger.info("Completed successfully, exiting")
         if running_on_digital_hub():
             '''TODO: output artifacts here'''
