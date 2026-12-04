@@ -36,14 +36,14 @@ def add_months(sourcedate, months):
     )
     return date(year, month, day)
 
-def main(data_location: str, output_dir:str, start_str="2020_01_01", end_str="2021_12_23", project_name: str | None = None, input_artifact_name:str | None = None):
+def main(data_location: str, output_dir:str, start_str="2020-01-01", end_str="2021-12-23", project_name: str | None = None, input_artifact_name:str | None = None):
     """
 
     Args:
         data_location (str): Where input data are. Or where input datasets are downloaded to from artifact on platform.
         output_dir (str): _description_
-        start_str (str, optional): _description_. Defaults to "2020_01_01".
-        end_str (str, optional): _description_. Defaults to "2021_12_23".
+        start_str (str, optional): _description_. Defaults to "2020-01-01".
+        end_str (str, optional): _description_. Defaults to "2021-12-23".
         project_name (str | None, optional): _description_. Defaults to None.
 
     Raises:
