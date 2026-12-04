@@ -63,7 +63,9 @@ def main(data_location: str, output_dir:str, start_str="2020-01-01", end_str="20
         DATA_DIR.mkdir(exist_ok=True) # folder likely won't exist locally in function runner, so create
         logger.info("Downloading artifact")
         artifact.download(str(DATA_DIR), overwrite=True) # don't know if accepts Path instance
+        
         DATA_DIR = DATA_DIR / data_location # platform weirdness
+        logger.info(f"DATA_DIR is now {DATA_DIR}")
         if DATA_DIR.exists():
             logger.info("Artifact download successful")
         else:
@@ -74,7 +76,7 @@ def main(data_location: str, output_dir:str, start_str="2020-01-01", end_str="20
         if not DATA_DIR.exists():
             raise ValueError(f"{DATA_DIR} does not exist")
     output_dir = Path(output_dir)
-    output_dir.mkdir(parents=True, exist_ok=True)
+    output_dir.mkdir(exist_ok=True)
 
     START_DATE = date.fromisoformat(start_str)
     END_LIMIT = date.fromisoformat(end_str)
