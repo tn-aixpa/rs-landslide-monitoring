@@ -3,8 +3,8 @@ Exports time_range_download
 """
 
 import argparse
-import os
 import io
+import os
 from logging import Logger
 from pathlib import Path
 
@@ -21,6 +21,7 @@ def _bypass_proxy(*hosts: str) -> None:
     for var in ("NO_PROXY", "no_proxy"):
         current = os.environ.get(var, "")
         os.environ[var] = ",".join(filter(None, [current, *hosts]))
+
 
 def _group_by_day(
     df: pd.DataFrame,

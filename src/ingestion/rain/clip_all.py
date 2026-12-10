@@ -1,6 +1,6 @@
-'''
+"""
 TODO Delete or rework
-'''
+"""
 
 from pathlib import Path
 
