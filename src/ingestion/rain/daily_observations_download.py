@@ -3,6 +3,7 @@ Exports time_range_download
 """
 
 import argparse
+import os
 import io
 from logging import Logger
 from pathlib import Path
@@ -15,6 +16,11 @@ from context import RunContext
 from parse_datetime import parse_datetime
 from setup_logging import setup_logging
 
+
+def _bypass_proxy(*hosts: str) -> None:
+    for var in ("NO_PROXY", "no_proxy"):
+        current = os.environ.get(var, "")
+        os.environ[var] = ",".join(filter(None, [current, *hosts]))
 
 def _group_by_day(
     df: pd.DataFrame,
@@ -204,6 +210,7 @@ def time_range_download(
 
 
 if __name__ == "__main__":
+    _bypass_proxy(".meteotrentino.it")
     logger = setup_logging()
     ap = argparse.ArgumentParser()
     ap.add_argument(
