@@ -36,7 +36,7 @@ def add_months(sourcedate, months):
     )
     return date(year, month, day)
 
-def main(data_location: str, output_dir:str, start_str="2020-01-01", end_str="2021-12-23", project_name: str | None = None, input_artifact_name:str | None = None):
+def main(data_location: str, output_dir:str, start_str, end_str, project_name: str | None = None, input_artifact_name:str | None = None, output_artifact_name:str|None = None):
     """
 
     Args:
@@ -56,14 +56,19 @@ def main(data_location: str, output_dir:str, start_str="2020-01-01", end_str="20
 
         if not input_artifact_name:
             raise ValueError("input_artifact_name must be specified while running on digital hub")
-        
+
+        if not output_artifact_name:
+            raise ValueError("output_artifact_name must be specified while running on digital hub")
+            
         project = dh.get_project(project_name)
         artifact = project.get_artifact(input_artifact_name)
         DATA_DIR = Path(data_location)
         DATA_DIR.mkdir(exist_ok=True) # folder likely won't exist locally in function runner, so create
         logger.info("Downloading artifact")
         artifact.download(str(DATA_DIR), overwrite=True) # don't know if accepts Path instance
-        DATA_DIR = DATA_DIR / data_location # platform weirdness
+        
+        DATA_DIR = DATA_DIR / Path(data_location).name # platform weirdness
+        logger.info(f"DATA_DIR is now {DATA_DIR}")
         if DATA_DIR.exists():
             logger.info("Artifact download successful")
         else:
@@ -73,12 +78,15 @@ def main(data_location: str, output_dir:str, start_str="2020-01-01", end_str="20
         DATA_DIR = Path(data_location)
         if not DATA_DIR.exists():
             raise ValueError(f"{DATA_DIR} does not exist")
-
-    Path(output_dir).mkdir(parents=True, exist_ok=True)
+    output_dir = Path(output_dir)
+    output_dir.mkdir(exist_ok=True)
 
     START_DATE = date.fromisoformat(start_str)
     END_LIMIT = date.fromisoformat(end_str)
     current_start = START_DATE
+
+    artifact_sources = []
+    
     while current_start < END_LIMIT:
         current_end = min(add_months(current_start, 4), END_LIMIT)
 
@@ -88,9 +96,9 @@ def main(data_location: str, output_dir:str, start_str="2020-01-01", end_str="20
         tag = f"{current_start.strftime('%d_%m_%Y')}_to_{current_end.strftime('%d_%m_%Y')}"
         csv_path = f"/tmp/rain_{tag}.csv"
         tif_path = output_dir / f"rain_{tag}.tif"
-
+        artifact_sources.append(str(tif_path)) # unfortunately platform doesn't accept Path instances everywhere.
         print(f"\n Processing: {date_from_str} -> {date_to_str}")
-        src_dir = Path.cwd()
+        src_dir = Path(__file__).parent
 
         logger.info("Downloading daily observations")
         subprocess.run(
@@ -118,6 +126,8 @@ def main(data_location: str, output_dir:str, start_str="2020-01-01", end_str="20
         )
 
         current_start = current_end
-        logger.info("Completed successfully, exiting")
-        if running_on_digital_hub():
-            '''TODO: output artifacts here'''
+        logger.info(f"Completed {current_start} successfully")
+        
+    if running_on_digital_hub():
+        src = artifact_sources[0] if len(artifact_sources) == 1 else artifact_sources # Workaround for dh bug in v0.14
+        dh.log_artifact(project=project_name, name=output_artifact_name,source=src)
