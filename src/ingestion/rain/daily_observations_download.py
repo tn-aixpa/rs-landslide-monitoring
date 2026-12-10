@@ -18,6 +18,9 @@ from setup_logging import setup_logging
 
 
 def _bypass_proxy(*hosts: str) -> None:
+    """
+    This is a workaround for platform's proxy which has all sorts of issues, so just skip it.
+    """
     for var in ("NO_PROXY", "no_proxy"):
         current = os.environ.get(var, "")
         os.environ[var] = ",".join(filter(None, [current, *hosts]))

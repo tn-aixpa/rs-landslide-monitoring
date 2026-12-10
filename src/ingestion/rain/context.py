@@ -58,6 +58,9 @@ class RunContext:
             data_dir / "stations_reprojected" / "alto_adige_stations.csv"
         )
 
+        # Final output rasters are clipped to this boundary before upload
+        self.clip_boundary_path = data_dir / "province_boundary" / "ammprv_v.shp"
+
     def apply_mask_to_np_array(self, np_array, transform):
         """
         TODO: code smell, move elsewhere.

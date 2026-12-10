@@ -4,6 +4,8 @@ from datetime import date
 from pathlib import Path
 
 import digitalhub as dh
+from clip_all import clip_rasters
+from context import RunContext
 from setup_logging import setup_logging
 
 
@@ -98,14 +100,19 @@ def main(
         DATA_DIR = Path(data_location)
         if not DATA_DIR.exists():
             raise ValueError(f"{DATA_DIR} does not exist")
+    boundary_path = RunContext(DATA_DIR).clip_boundary_path
+    if not boundary_path.exists():
+        raise FileNotFoundError(f"Clip boundary {boundary_path} does not exist")
+
     output_dir = Path(output_dir)
-    output_dir.mkdir(exist_ok=True)
+    unclipped_dir = output_dir / "unclipped"
+    unclipped_dir.mkdir(parents=True, exist_ok=True)
 
     START_DATE = date.fromisoformat(start_str)
     END_LIMIT = date.fromisoformat(end_str)
     current_start = START_DATE
 
-    artifact_sources = []
+    unclipped_tifs = []
 
     while current_start < END_LIMIT:
         current_end = min(add_months(current_start, 4), END_LIMIT)
@@ -115,10 +122,8 @@ def main(
 
         tag = f"{current_start.strftime('%d_%m_%Y')}_to_{current_end.strftime('%d_%m_%Y')}"
         csv_path = f"/tmp/rain_{tag}.csv"
-        tif_path = output_dir / f"rain_{tag}.tif"
-        artifact_sources.append(
-            str(tif_path)
-        )  # unfortunately platform doesn't accept Path instances everywhere.
+        tif_path = unclipped_dir / f"rain_{tag}.tif"
+        unclipped_tifs.append(tif_path)
         print(f"\n Processing: {date_from_str} -> {date_to_str}")
         src_dir = Path(__file__).parent
 
@@ -149,6 +154,11 @@ def main(
 
         current_start = current_end
         logger.info(f"Completed {current_start} successfully")
+
+    logger.info(f"Clipping outputs to {boundary_path}")
+    clipped_tifs = clip_rasters(unclipped_tifs, boundary_path, output_dir)
+    # unfortunately platform doesn't accept Path instances everywhere.
+    artifact_sources = [str(p) for p in clipped_tifs]
 
     if running_on_digital_hub():
         src = (
