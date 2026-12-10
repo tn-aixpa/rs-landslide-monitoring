@@ -1,8 +1,10 @@
 """
 Exports time_range_download
 """
+
 import argparse
 import io
+import os
 from logging import Logger
 from pathlib import Path
 
@@ -13,6 +15,15 @@ from constants import TIME_ZONE
 from context import RunContext
 from parse_datetime import parse_datetime
 from setup_logging import setup_logging
+
+
+def _bypass_proxy(*hosts: str) -> None:
+    """
+    This is a workaround for platform's proxy which has all sorts of issues, so just skip it.
+    """
+    for var in ("NO_PROXY", "no_proxy"):
+        current = os.environ.get(var, "")
+        os.environ[var] = ",".join(filter(None, [current, *hosts]))
 
 
 def _group_by_day(
@@ -141,7 +152,7 @@ def _download_trentino_archive(
         response.raise_for_status()
         df = pd.read_parquet(io.BytesIO(response.content))
 
-        df = df[df["code"] == "10.00"]  # Rain code
+        df = df[df["code"] == "10.00"]  # Rain sensor code
         df = df[df["quality"].isin([1, 2, 3, 145])]  # 145 is teletransmission
         # Make days line up
         df["time"] = df["time"].dt.tz_convert("Europe/Rome")
@@ -202,7 +213,8 @@ def time_range_download(
     return pd.concat(list_of_dfs, ignore_index=True)
 
 
-if __name__ == '__main__':
+if __name__ == "__main__":
+    _bypass_proxy(".meteotrentino.it")
     logger = setup_logging()
     ap = argparse.ArgumentParser()
     ap.add_argument(

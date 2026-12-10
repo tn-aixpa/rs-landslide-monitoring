@@ -512,7 +512,7 @@ if __name__ == "__main__":
     debug.add_argument(
         "--province",
         choices=["trentino", "bolzano"],
-        help="If set, only calculate climateology and results for specified province",
+        help="If set, only calculate climatology and results for specified province",
     )
 
     args = ap.parse_args()

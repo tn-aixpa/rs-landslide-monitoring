@@ -2,6 +2,10 @@
 
 ## Quickstart
 
+To run this on the platform, run through `digital_hub_entrypoint.ipynb` changing the top cell to match your desired inputs.
+
+To run this locally:
+
 There are two main scripts for this project.
 
 ```sh
@@ -11,7 +15,7 @@ python daily_observations_download.py --data-dir=/project/data  --date-from=15/0
 The second is `daily_rain_interpolation.py` which interpolates daily grids of rainfall over the province, outputting an aggregated geotiff over the period.
 An example of usage:
 ```sh
-python daily_rain_interpolation.py --data-dir=/project/data --observations-file=/tmp/rain_15_06_2026_to_15_10_2026.csv --observations-file=/tmp/rain_15_06_2026_to_15_10_2026.tif
+python daily_rain_interpolation.py --data-dir=/project/data --observations-file=/tmp/rain_15_06_2026_to_15_10_2026.csv --aggregate-output-file=/some/output/my_aggregate.tif
 ```
 
 The following datasets are required and placed in the project data directory specified by the `--data-dir` argument.
@@ -27,7 +31,7 @@ The following datasets are required and placed in the project data directory spe
 
 Daily datasets for alto-adige are downloaded from `https://geoservices.buergernetz.bz.it` and `https://archivio.meteotrentino.it`
 
-The process is run in parallel, controlled by the `-n_jobs` argument, defaulting to 4. Each process uses ~2 GB of RAM and 100% of the CPU it is assigned to. To download the observations + produce their outputs for an entire year takes about 10 minutes.
+The process is run in parallel, controlled by the `--n_jobs` argument, defaulting to 4. Each process uses ~2 GB of RAM and 100% of the CPU it is assigned to. To download the observations + produce their outputs for an entire year takes about 10 minutes.
 
 In terms of storage space, each daily output is roughly 500Kb. In order to save space and speed up the script, if a day was completely dry then no output gets written. The output for the 1 year period from 13/10/2025 to 13/10/2026 for example is 126.4 MB.
 
