@@ -57,11 +57,12 @@ class FeatureConfig:
     # soglia di coerenza media minima per tenere un'interferogramma nella serie storica
     min_mean_coherence: float = 0.4
     # soglia di coerenza per selezionare i punti "molto coerenti" usati per il calcolo dell'offset
-    high_coherence_threshold: float = 0.85
+    high_coherence_threshold: float = 0.90
     # soglia di coerenza media (sulle mappe cumulate) sotto la quale si maschera con NaN
-    cumulative_coherence_threshold: float = 0.4
+    cumulative_coherence_threshold: float = 0.6
     # soglia di coerenza per-banda sotto la quale si maschera con NaN le mappe della serie storica
     band_coherence_threshold: float = 0.6
+    maximum_displacement: float = 0.06
     default_output_artifact_name: str = "03_features"
 
 
@@ -556,6 +557,10 @@ def run(json_input: dict) -> None:
         proj, geoT, inc_angle_asc, inc_angle_desc,
     ) = v_ew_displ(input_path, list_filenames)
 
+    ds_trans = gdal.Open(trentino_slope_map_path, gdal.GA_ReadOnly)
+    slope_map = ds_trans.GetRasterBand(1).ReadAsArray()
+    ds_trans = None
+    gc.collect()
     # Tiene solo gli interferogrammi con coerenza media superiore alla soglia
     n_time = ew_displ_maps.shape[2]
     mean_coh = np.zeros(n_time,dtype=np.float32)#np.average(coh_maps, axis=(0, 1))
@@ -563,29 +568,35 @@ def run(json_input: dict) -> None:
     offset_v_displ_maps = np.zeros(n_time, dtype=np.float32)
     offset_asc = np.zeros(n_time, dtype=np.float32)
     offset_desc = np.zeros(n_time, dtype=np.float32)
+    slope_mask,_ = resize_array(slope_map,slope_map,target_shape=(coh_maps.shape[0],coh_maps.shape[1]))
+    slope_mask = slope_mask<5
+    gc.collect()
+    print("Calcolo offset")
     for i in range(n_time):
         mean_coh[i] = np.average(coh_maps[:,:,i][coh_maps[:,:,i]!=0])
-        most_coh_points = coh_maps[:, :, i] > CONFIG.high_coherence_threshold
-        offset_ew_displ_maps[i] = np.nanmean(ew_displ_maps[:, :, i][most_coh_points])
-        offset_v_displ_maps[i] = np.nanmean(v_displ_maps[:, :, i][most_coh_points])
-        offset_asc[i] = np.nanmean(asc[:, :, i][most_coh_points])
-        offset_desc[i] = np.nanmean(desc[:, :, i][most_coh_points])
-
+        most_coh_points = coh_maps[:, :, i][slope_mask] > CONFIG.high_coherence_threshold
+        offset_ew_displ_maps[i] = np.nanmean(ew_displ_maps[:, :, i][slope_mask][most_coh_points])
+        offset_v_displ_maps[i] = np.nanmean(v_displ_maps[:, :, i][slope_mask][most_coh_points])
+        offset_asc[i] = np.nanmean(asc[:, :, i][slope_mask][most_coh_points])
+        offset_desc[i] = np.nanmean(desc[:, :, i][slope_mask][most_coh_points])
+        gc.collect()
+    print("Applicazione offset")
     ew_displ_maps -= offset_ew_displ_maps
     v_displ_maps -= offset_v_displ_maps
     asc -= offset_asc
     desc -= offset_desc
     print(mean_coh)
+    print("Calcolo feature")
 
-    ew_displ_maps[coh_maps<CONFIG.min_mean_coherence] = np.nan#[np.logical_or(ew_displ_maps>0.55,ew_displ_maps<-0.55)]=0
-    v_displ_maps[coh_maps<CONFIG.min_mean_coherence] = np.nan#[np.logical_or(v_displ_maps>0.55,v_displ_maps<-0.55)]=0
-    asc[coh_asc<CONFIG.min_mean_coherence] = np.nan
-    desc[coh_desc<CONFIG.min_mean_coherence] = np.nan
+    ew_displ_maps[coh_maps<CONFIG.band_coherence_threshold] = np.nan#[np.logical_or(ew_displ_maps>0.06,ew_displ_maps<-0.06)]=0
+    v_displ_maps[coh_maps<CONFIG.band_coherence_threshold] = np.nan#[np.logical_or(v_displ_maps>0.06,v_displ_maps<-0.06)]=0
+    asc[coh_asc<CONFIG.band_coherence_threshold] = np.nan
+    desc[coh_desc<CONFIG.band_coherence_threshold] = np.nan
 
     # Bug corretto: in origine np.logical_and() veniva chiamato con un solo argomento,
     # cosa che solleva TypeError (è una ufunc binaria). La condizione da applicare è
     # semplicemente il confronto con la soglia di coerenza media.
-    low_coh_mask = mean_coh < CONFIG.min_mean_coherence
+    #low_coh_mask = mean_coh < CONFIG.min_mean_coherence
 
     # if np.sum(keep_img_mask) == 0:
     #     message = (
@@ -601,59 +612,68 @@ def run(json_input: dict) -> None:
     # keep_list_theta_ascending = [n for n, keep in zip(list_theta_ascending, keep_img_mask) if keep]
     # keep_list_theta_descending = [n for n, keep in zip(list_theta_descending, keep_img_mask) if keep]
 
-    v_displ_maps[:, :, low_coh_mask] = np.nan
-    ew_displ_maps[:, :, low_coh_mask] = np.nan
-    asc[:, :, low_coh_mask] = np.nan
-    desc[:, :, low_coh_mask] = np.nan
+    # v_displ_maps[:, :, low_coh_mask] = np.nan
+    # ew_displ_maps[:, :, low_coh_mask] = np.nan
+    # asc[:, :, low_coh_mask] = np.nan
+    # desc[:, :, low_coh_mask] = np.nan
     keep_list_filenames = list_filenames
     keep_list_theta_ascending = list_theta_ascending
     keep_list_theta_descending = list_theta_descending
 
     avg_coh_map = np.average(coh_maps, axis=-1)
 
-    ew_displ_maps4sum = np.copy(ew_displ_maps)
-    ew_displ_maps4sum[np.isnan(ew_displ_maps4sum)]=0
-    cum_sum_ew_displ_map = np.sum(ew_displ_maps4sum, axis=-1)
-    del ew_displ_maps4sum
+    # ew_displ_maps4sum = np.copy(ew_displ_maps)
+    # ew_displ_maps4sum[np.isnan(ew_displ_maps4sum)]=0
+    cum_sum_ew_displ_map = np.nansum(ew_displ_maps, axis=-1)
+    #del ew_displ_maps4sum
     gc.collect()
     masked_cum_sum_ew_displ_map = _mask_by_coherence(cum_sum_ew_displ_map, avg_coh_map, CONFIG.cumulative_coherence_threshold)
+    # masked_cum_sum_ew_displ_map[np.logical_or(masked_cum_sum_ew_displ_map>CONFIG.maximum_displacement,
+    #                                           masked_cum_sum_ew_displ_map<-CONFIG.maximum_displacement)]=np.nan
 
-    v_displ_maps4sum = np.copy(v_displ_maps)
-    v_displ_maps4sum[np.isnan(v_displ_maps4sum)]=0
-    cum_sum_v_displ_map = np.sum(v_displ_maps4sum, axis=-1)
-    del v_displ_maps4sum
+    # v_displ_maps4sum = np.copy(v_displ_maps)
+    # v_displ_maps4sum[np.isnan(v_displ_maps4sum)]=0
+    cum_sum_v_displ_map = np.nansum(v_displ_maps, axis=-1)
+    # del v_displ_maps4sum
     gc.collect()
     masked_cum_sum_v_displ_map = _mask_by_coherence(cum_sum_v_displ_map, avg_coh_map, CONFIG.cumulative_coherence_threshold)
+    # masked_cum_sum_v_displ_map[np.logical_or(masked_cum_sum_v_displ_map>CONFIG.maximum_displacement,
+    #                                         masked_cum_sum_v_displ_map<-CONFIG.maximum_displacement)]=np.nan
 
-    asc4sum = np.copy(asc)
-    asc4sum[np.isnan(asc4sum)] = 0
-    cum_sum_asc = np.sum(asc4sum, axis=-1)
-    del asc4sum
+    # asc4sum = np.copy(asc)
+    # asc4sum[np.isnan(asc4sum)] = 0
+    cum_sum_asc = np.nansum(asc, axis=-1)
+    # del asc4sum
     gc.collect()
 
-    desc4sum = np.copy(desc)
-    desc4sum[np.isnan(desc4sum)] = 0
-    cum_sum_desc = np.sum(desc4sum, axis=-1)
-    del desc4sum
+    # desc4sum = np.copy(desc)
+    # desc4sum[np.isnan(desc4sum)] = 0
+    cum_sum_desc = np.nansum(desc, axis=-1)
+    # del desc4sum
     gc.collect()
 
     avg_coh_asc = np.average(coh_asc, axis=-1)
     avg_coh_desc = np.average(coh_desc, axis=-1)
     masked_cum_sum_asc = _mask_by_coherence(cum_sum_asc, avg_coh_asc, CONFIG.cumulative_coherence_threshold)
     masked_cum_sum_desc = _mask_by_coherence(cum_sum_desc, avg_coh_desc, CONFIG.cumulative_coherence_threshold)
-
+    # masked_cum_sum_asc[np.logical_or(masked_cum_sum_asc>CONFIG.maximum_displacement,
+    #                                 masked_cum_sum_asc<-CONFIG.maximum_displacement)]=np.nan
+    # masked_cum_sum_desc[np.logical_or(masked_cum_sum_desc>CONFIG.maximum_displacement,
+    #                                     masked_cum_sum_desc<-CONFIG.maximum_displacement)]=np.nan
+    gc.collect()
     mask_AOI = np.logical_or(
         np.logical_and(masked_cum_sum_asc > 0, masked_cum_sum_desc < 0),
         np.logical_and(masked_cum_sum_asc < 0, masked_cum_sum_desc > 0),
     )
     cum_sum_ew_displ_map_AOI = np.copy(cum_sum_ew_displ_map)
     cum_sum_ew_displ_map_AOI[np.logical_not(mask_AOI)] = np.nan
+    # cum_sum_ew_displ_map_AOI[np.logical_or(cum_sum_ew_displ_map_AOI>CONFIG.maximum_displacement,
+    #                                         cum_sum_ew_displ_map_AOI<-CONFIG.maximum_displacement)]=np.nan
     cum_sum_v_displ_map_AOI = np.copy(cum_sum_v_displ_map)
     cum_sum_v_displ_map_AOI[np.logical_not(mask_AOI)] = np.nan
-
-    ds_trans = gdal.Open(trentino_slope_map_path, gdal.GA_ReadOnly)
-    slope_map = ds_trans.GetRasterBand(1).ReadAsArray()
-    ds_trans = None
+    # cum_sum_v_displ_map_AOI[np.logical_or(cum_sum_v_displ_map_AOI>CONFIG.maximum_displacement,
+    #                                         cum_sum_v_displ_map_AOI<-CONFIG.maximum_displacement)]=np.nan
+    gc.collect()
     ds_trans = gdal.Open(trentino_aspect_map_path, gdal.GA_ReadOnly)
     aspect_map = ds_trans.GetRasterBand(1).ReadAsArray()
     ds_trans = None
@@ -673,7 +693,7 @@ def run(json_input: dict) -> None:
 
     out_dir = os.path.join(result_path, f"{starting_date}_{ending_date}")
     os.makedirs(out_dir, exist_ok=True)
-
+    gc.collect()
     logger.info("Scrittura dei prodotti raster in %s", out_dir)
 
     masked_v_displ_maps = _mask_by_coherence(v_displ_maps, coh_maps, CONFIG.band_coherence_threshold)
