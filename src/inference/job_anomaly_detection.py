@@ -958,15 +958,18 @@ def main(config):
         imageTS[i,1,:,:] = resize_array(horizontal_displ_sum_ds.GetRasterBand(1).ReadAsArray(),(rows,cols))
         horizontal_displ_sum_ds = None
     imageTS[:,2,:,:] = np.copy(rainmaps)
+    # print(f"Spostamento verticale range valori: {np.nanmin(imageTS[:,0,:,:])}-{np.nanmax(imageTS[:,0,:,:])}")
+    # print(f"Spostamento orizzontale range valori: {np.nanmin(imageTS[:,1,:,:])}-{np.nanmax(imageTS[:,1,:,:])}")
+    input_image = np.copy(imageTS)
     del rainmaps
     logger.info("Normalizzazione")
     #normalization
-    imageTS[:,0,:,:] = normalize_in_range(imageTS[:,0,:,:],feat_range=[-0.55,0.55], min_value=-1, max_value=1)
-    imageTS[:,1,:,:] = normalize_in_range(imageTS[:,1,:,:],feat_range=[-0.55,0.55], min_value=-1, max_value=1)
-    imageTS[:,2,:,:] = normalize_in_range(imageTS[:,2,:,:],feat_range=[0,800], min_value=0, max_value=1)
+    input_image[:,0,:,:] = normalize_in_range(input_image[:,0,:,:],feat_range=[-0.55,0.55], min_value=-1, max_value=1)
+    input_image[:,1,:,:] = normalize_in_range(input_image[:,1,:,:],feat_range=[-0.55,0.55], min_value=-1, max_value=1)
+    input_image[:,2,:,:] = normalize_in_range(input_image[:,2,:,:],feat_range=[0,800], min_value=0, max_value=1)
     
     #recover in_channels
-    in_channels = imageTS.shape[1]
+    in_channels = input_image.shape[1]
 
     # build model architecture
     model = UTAE(in_channels=in_channels,out_conv=[32,in_channels])
@@ -1031,9 +1034,9 @@ def main(config):
     logger.info("Processing image time series")
     buffer = patch_size//3
     mini_patch_size = patch_size-(buffer*2)
-    to_add_first_rows = mini_patch_size-(imageTS.shape[2]%mini_patch_size)
-    to_add_first_cols = mini_patch_size-(imageTS.shape[3]%mini_patch_size)
-    imageTS_padded = np.pad(imageTS, ((0,0), (0,0), (0, to_add_first_rows), (0, to_add_first_cols)), 'symmetric')
+    to_add_first_rows = mini_patch_size-(input_image.shape[2]%mini_patch_size)
+    to_add_first_cols = mini_patch_size-(input_image.shape[3]%mini_patch_size)
+    imageTS_padded = np.pad(input_image, ((0,0), (0,0), (0, to_add_first_rows), (0, to_add_first_cols)), 'symmetric')
     n_step_h = imageTS_padded.shape[2]//mini_patch_size
     n_step_w = imageTS_padded.shape[3]//mini_patch_size
     imageTS_padded = np.pad(imageTS_padded, ((0,0), (0,0), (buffer,buffer), (buffer,buffer)), 'symmetric')
@@ -1083,16 +1086,28 @@ def main(config):
 
 
     logger.info("Anomaly detection")
-    mse_map = np.power(output_image-imageTS,2)
+    mse_map = np.power(output_image-input_image,2)
     anomaly_map = np.logical_and(np.any(mse_map[:,0,:,:]>th[0],axis=0),
-                                 np.any(mse_map[:,1,:,:]>th[1],axis=0))#np.all(output_image[:,:2,:,:]>th[:2],axis=(0,1))
-    # imageTS[:,0,:,:][np.logical_or(imageTS[:,0,:,:]>0.55,imageTS[:,0,:,:]<-0.55)]=0
-    # imageTS[:,1,:,:][np.logical_or(imageTS[:,1,:,:]>0.55,imageTS[:,1,:,:]<-0.55)]=0
-    control_mask_v = np.logical_and(np.any(imageTS[:,0,:,:]<0.55,axis=0),np.any(imageTS[:,0,:,:]>-0.55,axis=0))
-    control_mask_h = np.logical_and(np.any(imageTS[:,1,:,:]<0.55,axis=0),np.any(imageTS[:,1,:,:]>-0.55,axis=0))
-    control_mask = np.logical_or(control_mask_v,control_mask_h)
-    anomaly_map = np.logical_and(anomaly_map,control_mask)
-    # anomaly_map = np.logical_and(np.any(imageTS[:,0,:,:]>th,axis=0),np.any(imageTS[:,1,:,:]>th,axis=0))
+                                 np.any(mse_map[:,1,:,:]>th[1],axis=0))
+    # th = 0.006
+    # anomaly_vertical = np.logical_or(np.any(imageTS[:,0,:,:]>th,axis=0),np.any(imageTS[:,0,:,:]<-th,axis=0))
+    # anomaly_horizontal = np.logical_or(np.any(imageTS[:,1,:,:]>th,axis=0),np.any(imageTS[:,1,:,:]<-th,axis=0))
+    # anomaly_map = np.logical_and(anomaly_vertical,anomaly_horizontal)
+    print(f"Number of anomaly pixels: {np.sum(anomaly_map)}")
+    # control_mask_v = np.logical_and(np.all(imageTS[:,0,:,:]<0.6,axis=0),np.all(imageTS[:,0,:,:]>-0.6,axis=0))
+    # control_mask_h = np.logical_and(np.all(imageTS[:,1,:,:]<0.6,axis=0),np.all(imageTS[:,1,:,:]>-0.6,axis=0))
+    # control_mask = np.logical_or(control_mask_v,control_mask_h)
+    # anomaly_map = np.logical_and(anomaly_map,control_mask)
+    # print(f"Number of anomaly pixels after removing pixel values > 0.06: {np.sum(anomaly_map)}")
+
+    n_nan_mask_vertical = np.sum(np.isnan(imageTS[:,0,:,:]),axis=0)<=3
+    print(f"Number of True pixel in n_nan_mask vertical: {np.sum(n_nan_mask_vertical)}")
+    n_nan_mask_horizontal = np.sum(np.isnan(imageTS[:,1,:,:]),axis=0)<=3
+    print(f"Number of True pixel in n_nan_mask horizontal: {np.sum(n_nan_mask_horizontal)}")
+    n_nan_mask = np.logical_and(n_nan_mask_vertical,n_nan_mask_horizontal)
+    print(f"Number of True pixel in n_nan_mask: {np.sum(n_nan_mask)}")
+    anomaly_map = np.logical_and(anomaly_map,n_nan_mask)
+    print(f"Number of anomaly pixels after removing pixels with more than 3 nan values in time: {np.sum(anomaly_map)}")
 
     logger.info("Creazione vettoriali")
     polygon_path, centroid_path = mask_to_vectors(anomaly_map.astype(np.uint8),
